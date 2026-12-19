@@ -6,7 +6,7 @@ import asyncio
 import json
 import sys
 import time
-from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -31,6 +31,7 @@ from locallm.backends import BackendTarget
 
 DEFAULT_COMPACTION_TOKENS = 32768
 DEFAULT_TOOL_OUTPUT_MAX_TOKENS = 4000
+DEFAULT_PREVIEW_CHARS = 240
 
 _DIM = "\033[2m"
 _CYAN = "\033[36m"
@@ -39,27 +40,27 @@ _RED = "\033[31m"
 _RESET = "\033[0m"
 
 
+@dataclass(frozen=True)
 class TraceOptions:
     """Display options for streaming inference internals."""
 
-    def __init__(
-        self,
-        show_thoughts: bool = True,
-        show_tools: bool = True,
-        show_usage: bool = True,
-        preview_chars: int = 240,
-    ) -> None:
-        self.show_thoughts = show_thoughts
-        self.show_tools = show_tools
-        self.show_usage = show_usage
-        self.preview_chars = preview_chars
+    show_thoughts: bool = True
+    show_tools: bool = True
+    show_usage: bool = True
+    preview_chars: int = DEFAULT_PREVIEW_CHARS
 
 
 class _CompactionLogger(hooks.OnCompactionHook):
-    async def run(self, context: hooks.HookContext, data: Any) -> Any:
-        sys.stderr.write("\n[compaction] older turns summarized to stay within context limit\n")
-        sys.stderr.flush()
-        return data
+    def __init__(self, err: TextIO | None = None) -> None:
+        self._err = err
+
+    async def run(self, context: hooks.HookContext, data: types.Step) -> None:
+        err = self._err or sys.stderr
+        msg = "\n[compaction] older turns summarized to stay within context limit\n"
+        if getattr(err, "isatty", lambda: False)():
+            msg = f"{_DIM}{msg}{_RESET}"
+        err.write(msg)
+        err.flush()
 
 
 def _compact_preview(value: Any, limit: int) -> str:
@@ -74,28 +75,6 @@ def _compact_preview(value: Any, limit: int) -> str:
     if len(single) <= limit:
         return single
     return f"{single[:limit]}..."
-
-
-def _upgrade_interactive_policies(
-    policies: Sequence[policy.Policy],
-) -> list[policy.Policy]:
-    upgraded: list[policy.Policy] = []
-    for item in policies:
-        if (
-            item.tool == BuiltinTools.RUN_COMMAND.value
-            and item.decision == policy.Decision.DENY
-            and item.when is None
-        ):
-            upgraded.append(
-                policy.ask_user(
-                    BuiltinTools.RUN_COMMAND.value,
-                    handler=ask_user_handler,
-                    name=item.name or "interactive_confirm",
-                )
-            )
-        else:
-            upgraded.append(item)
-    return upgraded
 
 
 def build_agent_config(
@@ -119,12 +98,14 @@ def build_agent_config(
                 BuiltinTools.FIND_FILE,
             ]
         )
+    if interactive:
+        tools.append(BuiltinTools.ASK_QUESTION)
 
     policies: list[policy.Policy] = (
-        [policy.allow_all()] if allow_commands else list(policy.confirm_run_command())
+        [policy.allow_all()]
+        if allow_commands
+        else list(policy.confirm_run_command(handler=ask_user_handler if interactive else None))
     )
-    if interactive:
-        policies = _upgrade_interactive_policies(policies)
 
     capabilities = CapabilitiesConfig(
         enabled_tools=tools,
@@ -184,6 +165,11 @@ class StreamRenderer:
             self.out.flush()
             self._in_text = False
 
+    def close(self) -> None:
+        """Close any open thought or text line safely."""
+        self._close_thought()
+        self._close_text()
+
     def handle_chunk(self, chunk: types.StreamChunk | types.ToolCall | types.ToolResult) -> None:
         """Process a single semantic chunk from `ChatResponse.chunks`."""
         if isinstance(chunk, types.Thought):
@@ -200,8 +186,7 @@ class StreamRenderer:
         if isinstance(chunk, types.ToolCall):
             if not self.trace.show_tools:
                 return
-            self._close_thought()
-            self._close_text()
+            self.close()
             args_str = _compact_preview(chunk.args, self.trace.preview_chars)
             self.err.write(self._style(_YELLOW, f"[tool:{chunk.name}] {args_str}\n"))
             self.err.flush()
@@ -210,8 +195,7 @@ class StreamRenderer:
         if isinstance(chunk, types.ToolResult):
             if not self.trace.show_tools:
                 return
-            self._close_thought()
-            self._close_text()
+            self.close()
             if chunk.error or chunk.exception:
                 detail = _compact_preview(chunk.error or chunk.exception, self.trace.preview_chars)
                 self.err.write(self._style(_RED, f"[result:{chunk.name} ERROR] {detail}\n"))
@@ -230,8 +214,7 @@ class StreamRenderer:
 
     def finish(self, usage: types.UsageMetadata | None, elapsed_seconds: float) -> str:
         """Finalize stream output and optionally print token/timing stats."""
-        self._close_thought()
-        self._close_text()
+        self.close()
         if self.trace.show_usage:
             parts = [f"{elapsed_seconds:.1f}s"]
             if usage is not None:
@@ -252,14 +235,19 @@ async def _stream_turn(
     agent: Agent,
     prompt: str,
     trace: TraceOptions,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
 ) -> str:
-    renderer = StreamRenderer(trace=trace)
+    renderer = StreamRenderer(trace=trace, out=out, err=err)
     started = time.monotonic()
-    response = await agent.chat(prompt)
-    async for chunk in response.chunks:
-        renderer.handle_chunk(chunk)
-    elapsed = time.monotonic() - started
-    return renderer.finish(usage=response.usage_metadata, elapsed_seconds=elapsed)
+    try:
+        response = await agent.chat(prompt)
+        async for chunk in response.chunks:
+            renderer.handle_chunk(chunk)
+        elapsed = time.monotonic() - started
+        return renderer.finish(usage=response.usage_metadata, elapsed_seconds=elapsed)
+    finally:
+        renderer.close()
 
 
 async def _run_once_async(
@@ -300,7 +288,13 @@ async def _run_interactive_async(
                 if user_input.lower() in {"exit", "quit"}:
                     print("Goodbye!")
                     break
-                await _stream_turn(agent=agent, prompt=user_input, trace=trace)
+                try:
+                    await _stream_turn(agent=agent, prompt=user_input, trace=trace)
+                except (KeyboardInterrupt, EOFError):
+                    raise
+                except Exception as exc:
+                    sys.stderr.write(f"\n[locallm] turn error: {exc}\n")
+                    sys.stderr.flush()
             except (KeyboardInterrupt, EOFError):
                 print("\nGoodbye!")
                 break

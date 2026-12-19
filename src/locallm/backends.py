@@ -10,10 +10,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
 BackendKind = Literal["ollama", "openai", "lmstudio"]
+
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,33 @@ class BackendTarget:
     backend: BackendKind
     base_url: str
     model: str
+
+
+def _default_ollama_root() -> str:
+    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        return "http://127.0.0.1:11434"
+    normalized = raw if "://" in raw else f"http://{raw}"
+    parsed = urlparse(normalized)
+    host = parsed.hostname or "127.0.0.1"
+    if host in {"0.0.0.0", "::"}:
+        host = "127.0.0.1"
+    port = parsed.port or 11434
+    scheme = parsed.scheme or "http"
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host_fmt}:{port}"
+
+
+def _parse_local_ollama_host(ollama_root: str) -> str | None:
+    parsed = urlparse(ollama_root)
+    host = parsed.hostname
+    if not host or host not in _LOCAL_HOSTS:
+        return None
+    if host in {"0.0.0.0", "::"}:
+        host = "127.0.0.1"
+    port = parsed.port or 11434
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{host_fmt}:{port}"
 
 
 def _find_lms_binary() -> Path | None:
@@ -46,29 +76,39 @@ def _read_lmstudio_http_config() -> tuple[str, int]:
         return "127.0.0.1", 1234
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(data, dict):
+            return "127.0.0.1", 1234
+        host = str(data.get("networkInterface") or "127.0.0.1")
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        port = int(data.get("port") or 1234)
+        return host, port
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return "127.0.0.1", 1234
-    host = str(data.get("networkInterface") or "127.0.0.1")
-    if host == "0.0.0.0":
-        host = "127.0.0.1"
-    port = int(data.get("port") or 1234)
-    return host, port
 
 
 def _lms_json(lms_bin: Path, args: list[str]) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        [str(lms_bin), *args],
-        capture_output=True,
-        text=True,
-        timeout=15.0,
-    )
+    try:
+        proc = subprocess.run(
+            [str(lms_bin), *args],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
     if proc.returncode != 0 or not proc.stdout.strip():
         return []
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return []
-    return data if isinstance(data, list) else []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+def _extract_lmstudio_model_id(item: dict[str, Any]) -> str | None:
+    raw = item.get("identifier") or item.get("modelKey")
+    return str(raw) if raw else None
 
 
 def _is_url_ok(url: str) -> bool:
@@ -80,11 +120,17 @@ def _is_url_ok(url: str) -> bool:
         return False
 
 
-def _wait_until_reachable(url: str, timeout_seconds: float = 15.0) -> bool:
+def _wait_until_reachable(
+    url: str,
+    timeout_seconds: float = 15.0,
+    process: subprocess.Popen[Any] | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         if _is_url_ok(url):
             return True
+        if process is not None and process.poll() is not None:
+            return False
         time.sleep(0.4)
     return False
 
@@ -107,9 +153,13 @@ def _detect_lmstudio_model(lms_bin: Path | None, base_url: str) -> str:
         loaded = _lms_json(lms_bin, ["ps", "--json"])
         for item in loaded:
             if item.get("type") == "llm":
-                return str(item.get("identifier") or item.get("modelKey"))
-        if loaded:
-            return str(loaded[0].get("identifier") or loaded[0].get("modelKey"))
+                model_id = _extract_lmstudio_model_id(item)
+                if model_id:
+                    return model_id
+        for item in loaded:
+            model_id = _extract_lmstudio_model_id(item)
+            if model_id:
+                return model_id
 
         available = _lms_json(lms_bin, ["ls", "--json"])
         for item in available:
@@ -119,6 +169,28 @@ def _detect_lmstudio_model(lms_bin: Path | None, base_url: str) -> str:
     return _detect_openai_model(base_url)
 
 
+def _list_ollama_models_http(ollama_url: str) -> list[str] | None:
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            resp = client.get(f"{ollama_url}/api/tags")
+            if resp.status_code == 200:
+                models = resp.json().get("models", [])
+                return [str(m["name"]) for m in models if isinstance(m, dict) and m.get("name")]
+    except (httpx.HTTPError, ValueError):
+        return None
+    return None
+
+
+def _list_ollama_models_cli(ollama_bin: str) -> list[str]:
+    try:
+        proc = subprocess.run([ollama_bin, "list"], capture_output=True, text=True, timeout=10.0)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return [ln.split()[0] for ln in proc.stdout.splitlines()[1:] if ln.strip()]
+
+
 def _detect_ollama_model(ollama_url: str) -> str:
     def _pick_llm(names: list[str]) -> str | None:
         non_embed = [n for n in names if "embed" not in n.lower()]
@@ -126,26 +198,17 @@ def _detect_ollama_model(ollama_url: str) -> str:
             return non_embed[0]
         return names[0] if names else None
 
-    try:
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.get(f"{ollama_url}/api/tags")
-            if resp.status_code == 200:
-                models = resp.json().get("models", [])
-                names = [str(m["name"]) for m in models if isinstance(m, dict) and m.get("name")]
-                picked = _pick_llm(names)
-                if picked:
-                    return picked
-    except (httpx.HTTPError, ValueError):
-        pass
+    http_names = _list_ollama_models_http(ollama_url)
+    if http_names:
+        picked = _pick_llm(http_names)
+        if picked:
+            return picked
 
     ollama_bin = shutil.which("ollama")
     if ollama_bin:
-        proc = subprocess.run([ollama_bin, "list"], capture_output=True, text=True, timeout=10.0)
-        if proc.returncode == 0:
-            names = [ln.split()[0] for ln in proc.stdout.splitlines()[1:] if ln.strip()]
-            picked = _pick_llm(names)
-            if picked:
-                return picked
+        picked = _pick_llm(_list_ollama_models_cli(ollama_bin))
+        if picked:
+            return picked
 
     raise RuntimeError(
         "No Ollama model found. Pull a model (e.g. `ollama pull qwen3:8b`) or pass `--model`."
@@ -166,66 +229,99 @@ def resolve_backend(
 
     if backend == "lmstudio":
         host, port = _read_lmstudio_http_config()
-        resolved_base = (base_url or f"http://{host}:{port}/v1").rstrip("/")
+        default_base = f"http://{host}:{port}/v1"
+        resolved_base = (base_url or default_base).rstrip("/")
         lms_bin = _find_lms_binary()
         if auto_start and not _is_url_ok(f"{resolved_base}/models"):
+            if base_url is not None and resolved_base != default_base:
+                raise RuntimeError(
+                    f"LM Studio server is not reachable at {resolved_base} "
+                    "(auto-start is only supported for the configured local endpoint)."
+                )
             if lms_bin is None:
                 raise RuntimeError(
                     f"LM Studio server is not reachable at {resolved_base} and `lms` was not found."
                 )
-            subprocess.run(
-                [str(lms_bin), "server", "start", "--port", str(port)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-            )
-            _wait_until_reachable(f"{resolved_base}/models", timeout_seconds=10.0)
+            try:
+                subprocess.run(
+                    [str(lms_bin), "server", "start", "--port", str(port)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"Failed to start LM Studio server: {exc}") from exc
+            if not _wait_until_reachable(f"{resolved_base}/models", timeout_seconds=10.0):
+                raise RuntimeError(f"Timed out waiting for LM Studio server at {resolved_base}.")
 
         resolved_model = model or _detect_lmstudio_model(lms_bin, resolved_base)
         return BackendTarget(backend="lmstudio", base_url=resolved_base, model=resolved_model)
 
-    resolved_base = (base_url or "http://127.0.0.1:11434/v1").rstrip("/")
-    ollama_root = resolved_base[:-3] if resolved_base.endswith("/v1") else resolved_base
-    if auto_start and not _is_url_ok(f"{ollama_root}/api/tags"):
-        ollama_bin = shutil.which("ollama")
-        if not ollama_bin:
-            raise RuntimeError(
-                f"Ollama server is not reachable at {ollama_root} and `ollama` was not found."
-            )
-        env = {
-            **os.environ,
-            "OLLAMA_FLASH_ATTENTION": "1",
-            "OLLAMA_KV_CACHE_TYPE": "q8_0",
-        }
-        subprocess.Popen(
-            [ollama_bin, "serve"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
-        if not _wait_until_reachable(f"{ollama_root}/api/tags", timeout_seconds=15.0):
-            raise RuntimeError(f"Timed out waiting for `ollama serve` at {ollama_root}.")
+    if backend == "ollama":
+        resolved_base = (base_url or f"{_default_ollama_root()}/v1").rstrip("/")
+        ollama_root = resolved_base.removesuffix("/v1")
+        if auto_start and not _is_url_ok(f"{ollama_root}/api/tags"):
+            local_host = _parse_local_ollama_host(ollama_root)
+            if local_host is None:
+                raise RuntimeError(
+                    f"Ollama server is not reachable at {ollama_root} "
+                    "(auto-start is only supported for local endpoints)."
+                )
+            ollama_bin = shutil.which("ollama")
+            if not ollama_bin:
+                raise RuntimeError(
+                    f"Ollama server is not reachable at {ollama_root} and `ollama` was not found."
+                )
+            env = {
+                **os.environ,
+                "OLLAMA_HOST": local_host,
+                "OLLAMA_FLASH_ATTENTION": "1",
+                "OLLAMA_KV_CACHE_TYPE": "q8_0",
+            }
+            try:
+                proc = subprocess.Popen(
+                    [ollama_bin, "serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise RuntimeError(f"Failed to launch `ollama serve`: {exc}") from exc
+            if not _wait_until_reachable(
+                f"{ollama_root}/api/tags", timeout_seconds=15.0, process=proc
+            ):
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"`ollama serve` exited early with status {proc.returncode} "
+                        f"while starting at {ollama_root}."
+                    )
+                raise RuntimeError(f"Timed out waiting for `ollama serve` at {ollama_root}.")
 
-    resolved_model = model or _detect_ollama_model(ollama_root)
-    return BackendTarget(backend="ollama", base_url=resolved_base, model=resolved_model)
+        resolved_model = model or _detect_ollama_model(ollama_root)
+        return BackendTarget(backend="ollama", base_url=resolved_base, model=resolved_model)
+
+    raise ValueError(f"Unsupported backend: {backend!r}")
 
 
 def inspect_backends() -> dict[str, Any]:
     """Return non-mutating status of configured local backends."""
     ollama_bin = shutil.which("ollama")
-    ollama_reachable = _is_url_ok("http://127.0.0.1:11434/api/tags")
-    ollama_models: list[str] = []
-    if ollama_bin:
-        proc = subprocess.run([ollama_bin, "list"], capture_output=True, text=True, timeout=10.0)
-        if proc.returncode == 0:
-            ollama_models = [ln.split()[0] for ln in proc.stdout.splitlines()[1:] if ln.strip()]
+    ollama_root = _default_ollama_root()
+    http_models = _list_ollama_models_http(ollama_root)
+    ollama_reachable = http_models is not None
+    if http_models is not None:
+        ollama_models = http_models
+    elif ollama_bin:
+        ollama_models = _list_ollama_models_cli(ollama_bin)
+    else:
+        ollama_models = []
 
     status: dict[str, Any] = {
         "ollama": {
             "ollamaBin": ollama_bin,
-            "baseUrl": "http://127.0.0.1:11434/v1",
+            "baseUrl": f"{ollama_root}/v1",
             "reachable": ollama_reachable,
             "models": ollama_models,
         }
@@ -241,9 +337,15 @@ def inspect_backends() -> dict[str, Any]:
             "lmsBin": str(lms_bin),
             "baseUrl": lms_base,
             "reachable": _is_url_ok(f"{lms_base}/models"),
-            "loadedModels": [item.get("identifier") or item.get("modelKey") for item in lms_loaded],
+            "loadedModels": [
+                model_id
+                for item in lms_loaded
+                if (model_id := _extract_lmstudio_model_id(item)) is not None
+            ],
             "availableLlms": [
-                item.get("modelKey") for item in lms_models if item.get("type") == "llm"
+                str(item["modelKey"])
+                for item in lms_models
+                if item.get("type") == "llm" and item.get("modelKey")
             ],
         }
 

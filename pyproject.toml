@@ -1,0 +1,38 @@
+[project]
+name = "locallm"
+version = "0.1.0"
+description = "Lightweight local LLM agent CLI tuned for 16GB unified memory Macs"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-antigravity>=0.1.24",
+    "httpx>=0.29.0",
+    "typer>=0.29.4",
+]
+
+[project.scripts]
+locallm = "locallm.cli:app"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[build-system]
+requires = ["uv_build"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.pyright]
+include = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
